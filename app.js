@@ -17,14 +17,49 @@ app.use(rateLimit({
 }));
 
 // ================== GROQ ==================
-if (!process.env.GROQ_API_KEY) {
+// Soporta hasta 5 keys: GROQ_API_KEY, GROQ_API_KEY2 ... GROQ_API_KEY5
+const API_KEY_NAMES = ['GROQ_API_KEY', 'GROQ_API_KEY2', 'GROQ_API_KEY3', 'GROQ_API_KEY4', 'GROQ_API_KEY5'];
+const API_KEYS = API_KEY_NAMES
+  .map(name => process.env[name])
+  .filter(Boolean);
+
+if (API_KEYS.length === 0) {
   console.error('❌ Falta GROQ_API_KEY en el archivo .env');
   process.exit(1);
 }
 
-const groq = new Groq({
-  apiKey: process.env.GROQ_API_KEY
-});
+console.log(`🔑 ${API_KEYS.length} API key(s) cargada(s)`);
+
+const groqClients = API_KEYS.map(key => new Groq({ apiKey: key }));
+
+// Claves agotadas temporalmente (rate limit / cuota) -> timestamp hasta el que se evitan
+const blockedKeys = new Map(); // index -> timestamp
+const BLOCK_DURATION = 60 * 1000; // 1 minuto de cooldown
+let currentKeyIndex = 0;
+
+function getNextClient() {
+  const now = Date.now();
+  // Limpiar bloqueos expirados
+  for (const [idx, until] of blockedKeys) {
+    if (until <= now) blockedKeys.delete(idx);
+  }
+
+  // Buscar la siguiente key disponible (round-robin)
+  for (let i = 0; i < groqClients.length; i++) {
+    const idx = (currentKeyIndex + i) % groqClients.length;
+    if (!blockedKeys.has(idx)) {
+      currentKeyIndex = (idx + 1) % groqClients.length;
+      return { client: groqClients[idx], index: idx };
+    }
+  }
+  return null; // todas bloqueadas
+}
+
+function isQuotaError(err) {
+  return err.status === 429 ||
+    err.code === 'rate_limit_exceeded' ||
+    /rate limit|quota|too many requests/i.test(err.message || '');
+}
 
 // ================== ROUTES ==================
 app.get('/', (_, res) => {
@@ -39,12 +74,36 @@ app.post('/api/chat', async (req, res) => {
       return res.status(400).json({ error: 'Mensaje requerido' });
     }
 
-    const completion = await groq.chat.completions.create({
-      model: 'openai/gpt-oss-120b',
-      messages: [
-        { role: 'user', content: message }
-      ]
-    });
+    // Probar con cada key disponible hasta que una responda
+    let completion = null;
+    let lastError = null;
+
+    for (let attempt = 0; attempt < API_KEYS.length; attempt++) {
+      const selected = getNextClient();
+      if (!selected) break; // todas las keys están en cooldown
+
+      try {
+        completion = await selected.client.chat.completions.create({
+          model: 'openai/gpt-oss-120b',
+          messages: [
+            { role: 'user', content: message }
+          ]
+        });
+        break;
+      } catch (err) {
+        lastError = err;
+        console.error(`⚠️ Key #${selected.index + 1} falló: ${err.message}`);
+        if (isQuotaError(err)) {
+          blockedKeys.set(selected.index, Date.now() + BLOCK_DURATION);
+        } else {
+          break; // error que no es de cuota: no tiene sentido probar otra key
+        }
+      }
+    }
+
+    if (!completion) {
+      throw lastError || new Error('Todas las API keys están temporalmente bloqueadas');
+    }
 
     res.json({
       response: completion.choices[0].message.content
