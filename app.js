@@ -8,7 +8,7 @@ const Groq = require('groq-sdk');
 const app = express();
 
 app.use(cors({ origin: '*' }));
-app.use(express.json({ limit: '10kb' }));
+app.use(express.json());
 
 // ================== RATE LIMIT ==================
 app.use(rateLimit({
@@ -30,12 +30,11 @@ if (API_KEYS.length === 0) {
 
 console.log(`🔑 ${API_KEYS.length} API key(s) cargada(s)`);
 
-// Timeout de 30s para evitar que una request quede colgada
-const groqClients = API_KEYS.map(key => new Groq({ apiKey: key, timeout: 30000 }));
+const groqClients = API_KEYS.map(key => new Groq({ apiKey: key }));
 
 // Claves agotadas temporalmente (rate limit / cuota) -> timestamp hasta el que se evitan
 const blockedKeys = new Map(); // index -> timestamp
-const BLOCK_DURATION = 60 * 1000; // 1 minuto de cooldown por defecto
+const BLOCK_DURATION = 60 * 1000; // 1 minuto de cooldown
 let currentKeyIndex = 0;
 
 function getNextClient() {
@@ -57,20 +56,9 @@ function getNextClient() {
 }
 
 function isQuotaError(err) {
-  const status = err.status || err.statusCode;
-  return status === 429 ||
+  return err.status === 429 ||
     err.code === 'rate_limit_exceeded' ||
     /rate limit|quota|too many requests/i.test(err.message || '');
-}
-
-// Respeta el header Retry-After de Groq si existe (máx 15 min)
-function getRetryDelayMs(err) {
-  const retryAfter = err?.headers?.['retry-after'];
-  const seconds = Number(retryAfter);
-  if (!Number.isNaN(seconds) && seconds > 0) {
-    return Math.min(seconds * 1000, 15 * 60 * 1000);
-  }
-  return BLOCK_DURATION;
 }
 
 // ================== ROUTES ==================
@@ -82,11 +70,9 @@ app.post('/api/chat', async (req, res) => {
   try {
     const { message } = req.body;
 
-    // Los prompts del frontend son plantillas largas (~1-2k chars)
-    if (typeof message !== 'string' || !message.trim() || message.length > 4000) {
-      return res.status(400).json({ error: 'El mensaje debe ser un texto entre 1 y 4000 caracteres' });
+    if (!message) {
+      return res.status(400).json({ error: 'Mensaje requerido' });
     }
-    const prompt = message.trim();
 
     // Probar con cada key disponible hasta que una responda
     let completion = null;
@@ -99,10 +85,8 @@ app.post('/api/chat', async (req, res) => {
       try {
         completion = await selected.client.chat.completions.create({
           model: 'openai/gpt-oss-120b',
-          temperature: 0.2,
-          max_tokens: 500,
           messages: [
-            { role: 'user', content: prompt }
+            { role: 'user', content: message }
           ]
         });
         break;
@@ -110,8 +94,7 @@ app.post('/api/chat', async (req, res) => {
         lastError = err;
         console.error(`⚠️ Key #${selected.index + 1} falló: ${err.message}`);
         if (isQuotaError(err)) {
-          // Cooldown según Retry-After (o 1 min por defecto)
-          blockedKeys.set(selected.index, Date.now() + getRetryDelayMs(err));
+          blockedKeys.set(selected.index, Date.now() + BLOCK_DURATION);
         } else {
           break; // error que no es de cuota: no tiene sentido probar otra key
         }
@@ -119,10 +102,7 @@ app.post('/api/chat', async (req, res) => {
     }
 
     if (!completion) {
-      const isQuota = lastError && isQuotaError(lastError);
-      return res.status(isQuota ? 429 : 500).json({
-        error: isQuota ? 'Cuota de API temporalmente agotada' : 'Error interno'
-      });
+      throw lastError || new Error('Todas las API keys están temporalmente bloqueadas');
     }
 
     res.json({
@@ -132,7 +112,8 @@ app.post('/api/chat', async (req, res) => {
   } catch (err) {
     console.error('❌ Error:', err.message);
     res.status(500).json({
-      error: 'Error interno'
+      error: 'Error interno',
+      details: err.message
     });
   }
 });
