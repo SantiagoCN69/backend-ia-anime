@@ -82,8 +82,9 @@ app.post('/api/chat', async (req, res) => {
   try {
     const { message } = req.body;
 
-    if (typeof message !== 'string' || !message.trim() || message.length > 500) {
-      return res.status(400).json({ error: 'El mensaje debe ser un texto entre 1 y 500 caracteres' });
+    // Los prompts del frontend son plantillas largas (~1-2k chars)
+    if (typeof message !== 'string' || !message.trim() || message.length > 4000) {
+      return res.status(400).json({ error: 'El mensaje debe ser un texto entre 1 y 4000 caracteres' });
     }
     const prompt = message.trim();
 
