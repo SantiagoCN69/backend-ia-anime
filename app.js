@@ -4,52 +4,48 @@ const cors = require('cors');
 const rateLimit = require('express-rate-limit');
 const Groq = require('groq-sdk');
 
+// ================== APP ==================
 const app = express();
 
-const ALLOWED_ORIGINS = [
-  'https://ani.zenlite.workers.dev',
-  'https://anizenlite.netlify.app',
-  'http://localhost:4321',
-  'http://localhost:3000'
-];
-
-app.use(cors({
-  origin: (origin, callback) => {
-    if (!origin || ALLOWED_ORIGINS.includes(origin)) {
-      return callback(null, true);
-    }
-    callback(new Error('Origen no permitido por CORS'));
-  }
-}));
-
+app.use(cors({ origin: '*' }));
 app.use(express.json({ limit: '10kb' }));
 
-app.use('/api/', rateLimit({
+// ================== RATE LIMIT ==================
+app.use(rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 60,
-  standardHeaders: true,
-  legacyHeaders: false
+  max: 100
 }));
 
-const API_KEYS = ['GROQ_API_KEY', 'GROQ_API_KEY2', 'GROQ_API_KEY3', 'GROQ_API_KEY4', 'GROQ_API_KEY5']
+// ================== GROQ ==================
+// Soporta hasta 5 keys: GROQ_API_KEY, GROQ_API_KEY2 ... GROQ_API_KEY5
+const API_KEY_NAMES = ['GROQ_API_KEY', 'GROQ_API_KEY2', 'GROQ_API_KEY3', 'GROQ_API_KEY4', 'GROQ_API_KEY5'];
+const API_KEYS = API_KEY_NAMES
   .map(name => process.env[name])
   .filter(Boolean);
 
 if (API_KEYS.length === 0) {
-  console.error('Falta GROQ_API_KEY en .env');
+  console.error('❌ Falta GROQ_API_KEY en el archivo .env');
   process.exit(1);
 }
 
-const groqClients = API_KEYS.map(key => new Groq({ apiKey: key }));
-const blockedKeys = new Map();
+console.log(`🔑 ${API_KEYS.length} API key(s) cargada(s)`);
+
+// Timeout de 30s para evitar que una request quede colgada
+const groqClients = API_KEYS.map(key => new Groq({ apiKey: key, timeout: 30000 }));
+
+// Claves agotadas temporalmente (rate limit / cuota) -> timestamp hasta el que se evitan
+const blockedKeys = new Map(); // index -> timestamp
+const BLOCK_DURATION = 60 * 1000; // 1 minuto de cooldown por defecto
 let currentKeyIndex = 0;
 
 function getNextClient() {
   const now = Date.now();
+  // Limpiar bloqueos expirados
   for (const [idx, until] of blockedKeys) {
     if (until <= now) blockedKeys.delete(idx);
   }
 
+  // Buscar la siguiente key disponible (round-robin)
   for (let i = 0; i < groqClients.length; i++) {
     const idx = (currentKeyIndex + i) % groqClients.length;
     if (!blockedKeys.has(idx)) {
@@ -57,93 +53,91 @@ function getNextClient() {
       return { client: groqClients[idx], index: idx };
     }
   }
-  return null;
+  return null; // todas bloqueadas
 }
 
+function isQuotaError(err) {
+  const status = err.status || err.statusCode;
+  return status === 429 ||
+    err.code === 'rate_limit_exceeded' ||
+    /rate limit|quota|too many requests/i.test(err.message || '');
+}
+
+// Respeta el header Retry-After de Groq si existe (máx 15 min)
 function getRetryDelayMs(err) {
   const retryAfter = err?.headers?.['retry-after'];
   const seconds = Number(retryAfter);
   if (!Number.isNaN(seconds) && seconds > 0) {
     return Math.min(seconds * 1000, 15 * 60 * 1000);
   }
-  return 60 * 1000;
+  return BLOCK_DURATION;
 }
 
-function isQuotaError(err) {
-  return err?.status === 429 ||
-    err?.code === 'rate_limit_exceeded' ||
-    /rate limit|quota|too many requests/i.test(err?.message || '');
-}
-
-const SYSTEM_PROMPT = `Eres un experto en catálogo de anime (MyAnimeList/AniList).
-Responde exclusivamente en formato JSON válido con esta estructura:
-{
-  "title_romaji": "Título oficial en romaji",
-  "title_english": "Título en inglés o null",
-  "title_spanish": "Título conocido en español o null",
-  "confidence": "alta | media | baja"
-}
-No agregues explicaciones ni markdown.`;
-
+// ================== ROUTES ==================
 app.get('/', (_, res) => {
-  res.json({ status: 'ok' });
+  res.send('API Groq funcionando 🚀');
 });
 
 app.post('/api/chat', async (req, res) => {
-  const { message } = req.body;
+  try {
+    const { message } = req.body;
 
-  if (typeof message !== 'string' || !message.trim() || message.length > 500) {
-    return res.status(400).json({ error: 'El mensaje debe ser un texto entre 1 y 500 caracteres' });
-  }
+    if (typeof message !== 'string' || !message.trim() || message.length > 500) {
+      return res.status(400).json({ error: 'El mensaje debe ser un texto entre 1 y 500 caracteres' });
+    }
+    const prompt = message.trim();
 
-  let completion = null;
-  let lastError = null;
+    // Probar con cada key disponible hasta que una responda
+    let completion = null;
+    let lastError = null;
 
-  for (let attempt = 0; attempt < API_KEYS.length; attempt++) {
-    const selected = getNextClient();
-    if (!selected) break;
+    for (let attempt = 0; attempt < API_KEYS.length; attempt++) {
+      const selected = getNextClient();
+      if (!selected) break; // todas las keys están en cooldown
 
-    try {
-      completion = await selected.client.chat.completions.create({
-        model: 'openai/gpt-oss-120b',
-        reasoning_effort: 'low',
-        temperature: 0.2,
-        max_tokens: 300,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: SYSTEM_PROMPT },
-          { role: 'user', content: message.trim() }
-        ]
-      });
-      break;
-    } catch (err) {
-      lastError = err;
-      console.error(`Key #${selected.index + 1} falló (${err.status || 'ERR'}): ${err.message}`);
-
-      if (isQuotaError(err)) {
-        blockedKeys.set(selected.index, Date.now() + getRetryDelayMs(err));
-      } else {
+      try {
+        completion = await selected.client.chat.completions.create({
+          model: 'openai/gpt-oss-120b',
+          temperature: 0.2,
+          max_tokens: 500,
+          messages: [
+            { role: 'user', content: prompt }
+          ]
+        });
         break;
+      } catch (err) {
+        lastError = err;
+        console.error(`⚠️ Key #${selected.index + 1} falló: ${err.message}`);
+        if (isQuotaError(err)) {
+          // Cooldown según Retry-After (o 1 min por defecto)
+          blockedKeys.set(selected.index, Date.now() + getRetryDelayMs(err));
+        } else {
+          break; // error que no es de cuota: no tiene sentido probar otra key
+        }
       }
     }
-  }
 
-  if (!completion) {
-    const status = lastError && !isQuotaError(lastError) ? 500 : 429;
-    return res.status(status).json({
-      error: status === 429 ? 'Cuota de API temporalmente agotada' : 'Error al procesar la solicitud'
+    if (!completion) {
+      const isQuota = lastError && isQuotaError(lastError);
+      return res.status(isQuota ? 429 : 500).json({
+        error: isQuota ? 'Cuota de API temporalmente agotada' : 'Error interno'
+      });
+    }
+
+    res.json({
+      response: completion.choices[0].message.content
     });
-  }
 
-  try {
-    const parsed = JSON.parse(completion.choices[0].message.content);
-    return res.json({ data: parsed });
-  } catch {
-    return res.json({ response: completion.choices[0].message.content });
+  } catch (err) {
+    console.error('❌ Error:', err.message);
+    res.status(500).json({
+      error: 'Error interno'
+    });
   }
 });
 
+// ================== SERVER ==================
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-  console.log(`Servidor activo en http://localhost:${PORT} (${API_KEYS.length} keys)`);
+  console.log(`✅ Servidor activo: http://localhost:${PORT}`);
 });
