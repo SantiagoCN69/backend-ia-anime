@@ -7,7 +7,23 @@ const Groq = require('groq-sdk');
 // ================== APP ==================
 const app = express();
 
-app.use(cors({ origin: '*' }));
+// Solo orígenes permitidos (producción + desarrollo local)
+const ALLOWED_ORIGINS = [
+  'https://ani.zenlite.workers.dev',
+  'https://anizenlite.netlify.app',
+  'http://localhost:4321',
+  'http://localhost:3000'
+];
+
+app.use(cors({
+  origin: (origin, callback) => {
+    // Permite requests sin origen (Postman, curl, same-origin) y los de la lista
+    if (!origin || ALLOWED_ORIGINS.includes(origin)) {
+      return callback(null, true);
+    }
+    callback(new Error('Origen no permitido por CORS'));
+  }
+}));
 app.use(express.json());
 
 // ================== RATE LIMIT ==================
@@ -85,6 +101,9 @@ app.post('/api/chat', async (req, res) => {
       try {
         completion = await selected.client.chat.completions.create({
           model: 'openai/gpt-oss-120b',
+          reasoning_effort: 'low',
+          temperature: 0.2,
+          max_tokens: 500,
           messages: [
             { role: 'user', content: message }
           ]
