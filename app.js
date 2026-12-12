@@ -13,7 +13,8 @@ const ALLOWED_ORIGINS = [
   'https://anizenlite.netlify.app',
   'http://localhost:4321',
   'http://localhost:3000',
-  'http://localhost:5001'
+  'http://127.0.0.1:5501',
+  'http://localhost:5501'
 ];
 
 app.use(cors({
