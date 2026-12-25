@@ -50,10 +50,50 @@ console.log(`🔑 ${API_KEYS.length} API key(s) cargada(s)`);
 
 const groqClients = API_KEYS.map(key => new Groq({ apiKey: key }));
 
-// Claves agotadas temporalmente (rate limit / cuota) -> timestamp hasta el que se evitan
-const blockedKeys = new Map(); // index -> timestamp
-const BLOCK_DURATION = 60 * 1000; // 1 minuto de cooldown
+// Claves agotadas temporalmente (rate limit / cuota) -> timestamp hasta el que se evitan.
+// El cooldown escala con los fallos consecutivos: un 429 por minuto se
+// resuelve rápido, pero la cuota DIARIA de Groq free tier no vuelve en 60s
+// y reintentar cada minuto solo genera spam de errores y requests quemadas.
+const blockedKeys = new Map(); // index -> timestamp hasta el que está bloqueada
+const failCount = new Map();   // index -> fallos de cuota consecutivos
+const BASE_BLOCK = 60 * 1000;        // 1 minuto
+const MAX_BLOCK = 30 * 60 * 1000;    // 30 minutos de tope para rate limit puntual
 let currentKeyIndex = 0;
+
+// Cuota diaria agotada (TPD/RPD): Groq la resetea a medianoche UTC.
+function esCuotaDiaria(err) {
+  const texto = `${err.code || ''} ${err.message || ''}`;
+  return /per day|daily|TPD|RPD|tokens per day|requests per day/i.test(texto);
+}
+
+function msHastaMedianocheUtc() {
+  const ahora = new Date();
+  const proxima = Date.UTC(
+    ahora.getUTCFullYear(), ahora.getUTCMonth(), ahora.getUTCDate() + 1
+  );
+  return proxima - ahora.getTime();
+}
+
+function registrarFalloCuota(index, err) {
+  const fallos = (failCount.get(index) || 0) + 1;
+  failCount.set(index, fallos);
+
+  let duracion;
+  if (esCuotaDiaria(err)) {
+    // Bloqueo largo: hasta el próximo reset diario (+2 min de margen).
+    duracion = msHastaMedianocheUtc() + 2 * 60 * 1000;
+  } else {
+    // Backoff exponencial: 1min, 2min, 4min... hasta el tope.
+    duracion = Math.min(BASE_BLOCK * 2 ** (fallos - 1), MAX_BLOCK);
+  }
+
+  blockedKeys.set(index, Date.now() + duracion);
+  console.warn(`⛔ Key #${index + 1} en cooldown por ${Math.round(duracion / 60000)} min (${fallos} fallo(s) seguidos)`);
+}
+
+function registrarExito(index) {
+  failCount.delete(index);
+}
 
 function getNextClient() {
   const now = Date.now();
@@ -110,12 +150,13 @@ app.post('/api/chat', async (req, res) => {
             { role: 'user', content: message }
           ]
         });
+        registrarExito(selected.index);
         break;
       } catch (err) {
         lastError = err;
         console.error(`⚠️ Key #${selected.index + 1} falló: ${err.message}`);
         if (isQuotaError(err)) {
-          blockedKeys.set(selected.index, Date.now() + BLOCK_DURATION);
+          registrarFalloCuota(selected.index, err);
         } else {
           break; // error que no es de cuota: no tiene sentido probar otra key
         }
@@ -123,7 +164,20 @@ app.post('/api/chat', async (req, res) => {
     }
 
     if (!completion) {
-      throw lastError || new Error('Todas las API keys están temporalmente bloqueadas');
+      // Si todas las keys están en cooldown por cuota (o acaban de
+      // fallar con 429), es un problema temporal del proveedor:
+      // 503 + Retry-After es más correcto que 500.
+      if (!lastError || isQuotaError(lastError)) {
+        const hasta = [...blockedKeys.values()].reduce((a, b) => Math.max(a, b), 0);
+        const retryAfter = Math.max(1, Math.ceil((hasta - Date.now()) / 1000));
+        res.set('Retry-After', String(retryAfter));
+        return res.status(503).json({
+          error: 'Servicio de IA saturado',
+          details: 'Todas las API keys están temporalmente bloqueadas',
+          retryAfter
+        });
+      }
+      throw lastError;
     }
 
     res.json({
